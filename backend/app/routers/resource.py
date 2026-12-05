@@ -1,16 +1,23 @@
 """统一资源接口：查询、导出、登记和动作按模块 key 分派到领域服务。
 
+清单导出的序列化与交付由 app.delivery 承担：一次导出登记为一次交付，
+支持分段回传、交付回执与交接时段查询。
+
 支持跨模块关联查询 /api/cross/{source}/{source_id}/{target}。
 """
 from __future__ import annotations
 
-import csv
-import io
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
+from app.delivery import (
+    begin_delivery,
+    delivery_status,
+    get_delivery_meta,
+    segment_stream,
+)
 from app.schemas import ActionPayload, ActionResult, EntryPayload, PageResult
 from app.services import service_for
 from app.store import store
@@ -26,6 +33,23 @@ def require_service(module: str):
     return service
 
 
+def _list_filters(service, request: Request) -> dict[str, str]:
+    return {
+        key: value.strip()
+        for key, value in request.query_params.items()
+        if key in service.LIST_FIELDS and value.strip()
+    }
+
+
+def _delivery_headers(meta: dict, index: int, filename: str) -> dict[str, str]:
+    return {
+        "Content-Disposition": f'attachment; filename="{filename}"',
+        "X-Delivery-Id": meta["delivery_id"],
+        "X-Segment-Index": str(index),
+        "X-Segment-Count": str(meta["segment_count"]),
+    }
+
+
 @router.get("/{module}", response_model=PageResult[dict])
 def list_entries(
     module: str,
@@ -36,11 +60,7 @@ def list_entries(
     size: int = Query(default=20, ge=1, le=200),
 ) -> PageResult[dict]:
     service = require_service(module)
-    filters = {
-        key: value.strip()
-        for key, value in request.query_params.items()
-        if key in service.LIST_FIELDS and value.strip()
-    }
+    filters = _list_filters(service, request)
     items, total = service.list_entries(
         filters=filters, keyword=keyword, status=status, page=page, size=size)
     return PageResult(items=items, total=total, page=page, size=size)
@@ -53,28 +73,64 @@ def export_entries(
     keyword: str | None = Query(default=None),
     status: str | None = Query(default=None),
 ) -> StreamingResponse:
+    """整份清单导出：登记为一次交付并逐行流式回传，取回完整内容后授予回执。"""
     service = require_service(module)
-    filters = {
-        key: value.strip()
-        for key, value in request.query_params.items()
-        if key in service.LIST_FIELDS and value.strip()
-    }
-    items, _ = service.list_entries(
-        filters=filters, keyword=keyword, status=status, page=1, size=1_000_000)
-    output = io.StringIO()
-    output.write("\ufeff")
-    writer = csv.writer(output, lineterminator="\n")
-    writer.writerow(["id", *service.LIST_FIELDS, "status"])
-    for item in items:
-        values = [item.get("id"), *(item.get(field, "") for field in service.LIST_FIELDS),
-                  item.get("status", "")]
-        writer.writerow([
-            "'" + str(value) if str(value or "").startswith(("=", "+", "-", "@")) else value
-            for value in values
-        ])
+    filters = _list_filters(service, request)
+    meta = begin_delivery(service, filters=filters, keyword=keyword, status=status)
     return StreamingResponse(
-        iter([output.getvalue()]), media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{module}.csv"'},
+        segment_stream(meta, 0),
+        media_type="text/csv; charset=utf-8",
+        headers=_delivery_headers(meta, 0, f"{module}.csv"),
+    )
+
+
+@router.get("/{module}/export/segments")
+def export_entries_segmented(
+    module: str,
+    request: Request,
+    keyword: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+    segment_size: int = Query(ge=1),
+    vehicle_trip: str | None = Query(default=None),
+    reserve_slot: bool = Query(default=False),
+) -> StreamingResponse:
+    """分段交付首段：按同一依据快照清单，后续分段凭交付标识取回。"""
+    service = require_service(module)
+    filters = _list_filters(service, request)
+    meta = begin_delivery(
+        service, filters=filters, keyword=keyword, status=status,
+        segment_size=segment_size, vehicle_trip=vehicle_trip,
+        reserve_slot=reserve_slot)
+    return StreamingResponse(
+        segment_stream(meta, 0),
+        media_type="text/csv; charset=utf-8",
+        headers=_delivery_headers(meta, 0, f"{module}.part0.csv"),
+    )
+
+
+@router.get("/deliveries/{delivery_id}")
+def delivery_state(delivery_id: str) -> dict[str, Any]:
+    """交付状态查询：分段送达进度、交付回执与交接时段（已保留待补/可给其他车调度）。"""
+    status_view = delivery_status(delivery_id)
+    if status_view is None:
+        raise HTTPException(status_code=404, detail=f"清单交付 {delivery_id} 不存在")
+    return status_view
+
+
+@router.get("/deliveries/{delivery_id}/segments/{index}")
+def delivery_segment(delivery_id: str, index: int) -> StreamingResponse:
+    """取回已登记交付的指定分段：内容与首段共用同一快照依据。"""
+    meta = get_delivery_meta(delivery_id)
+    if meta is None:
+        raise HTTPException(status_code=404, detail=f"清单交付 {delivery_id} 不存在")
+    if not 0 <= index < meta["segment_count"]:
+        raise HTTPException(
+            status_code=404,
+            detail=f"清单交付 {delivery_id} 分段 {index} 不存在（共 {meta['segment_count']} 段）")
+    return StreamingResponse(
+        segment_stream(meta, index),
+        media_type="text/csv; charset=utf-8",
+        headers=_delivery_headers(meta, index, f"{meta['module']}.part{index}.csv"),
     )
 
 

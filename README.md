@@ -16,6 +16,7 @@
 │   └── vite.config.ts        dev server 配置（open: false）
 ├── backend/                  FastAPI（Python） 后端
 │   ├── app/routers/resource.py  通用查询/导出/登记/动作接口
+│   ├── app/delivery.py          清单序列化共用规则与分段交付/回执/交接时段
 │   ├── app/services/<key>.py    每个模块独立领域逻辑
 │   ├── app/services/base.py     共享服务骨架
 │   └── app/store.py          内存数据仓库与示例数据
@@ -75,3 +76,10 @@ npm run dev
 - 各模块的校验和状态流转位于对应的服务文件中。
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+- 清单导出的序列化与交付统一走 `app/delivery.py`：一次导出登记为一次交付并对清单内容
+  做快照，`GET /api/{module}/export` 整份取回，`GET /api/{module}/export/segments`
+  开始分段交付，后续分段凭 `GET /api/deliveries/{交付标识}/segments/{序号}` 按同一依据
+  取回；全部分段送达后授予唯一交付回执，`GET /api/deliveries/{交付标识}` 可查送达进度、
+  回执与交接时段（已保留待补/可给其他车调度）。
+- 采购订单登记时可携带 `清单交付标识` 与 `原选编号` 标注选货依据，系统核对交付快照并
+  记录本次确有的交付证据；箱号独立核准只证明选货批次，不构成完整交付材料。

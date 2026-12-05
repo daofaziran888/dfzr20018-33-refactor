@@ -17,6 +17,8 @@ class WarehouseService(BaseModuleService):
     ACTION_RULES = {"登记入库": "已确认", "提交确认": "待确认", "撤回记录": "已撤回"}
     NEGATIVE_ACTIONS = ["撤回记录"]
     ACTION_HOLD = None
+    # 仓管为批次单独签出的可核对箱号，随单保存但不进清单列
+    EXTRA_FIELDS = ["签出箱号"]
 
     def _validate_entry(self, values: dict[str, Any]) -> list[str]:
         errors = []

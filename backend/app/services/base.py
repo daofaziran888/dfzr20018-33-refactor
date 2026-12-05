@@ -19,6 +19,7 @@ class BaseModuleService:
     NEGATIVE_ACTIONS: list[str] = []
     ACTION_HOLD = None
     CROSS_REF_FIELDS: list[str] = []  # Fields whose values should be validated as cross-refs
+    EXTRA_FIELDS: list[str] = []  # 随单保存的非列表字段（如清单交付标识、原选编号）
 
     def list_entries(
         self,
@@ -83,6 +84,11 @@ class BaseModuleService:
         for field, target_module in store.get_cross_ref_targets(self.MODULE).items():
             if field not in entry and field in values:
                 entry[field] = values[field]
+        # Save additional declared fields that are not in LIST_FIELDS
+        for field in self.EXTRA_FIELDS:
+            if field not in entry and field in values:
+                entry[field] = values[field]
+        self._enrich_entry(entry, values)
         entry["status"] = self.STATUS_ORDER[0]
         entry["pending"] = True
         entry["abnormal"] = False
@@ -92,6 +98,10 @@ class BaseModuleService:
     def _validate_entry(self, values: dict[str, Any]) -> list[str]:
         """Hook for domain-specific business validation. Override in subclasses."""
         return []
+
+    def _enrich_entry(self, entry: dict[str, Any], values: dict[str, Any]) -> None:
+        """Hook to attach derived fields (e.g. delivery evidence) before persisting."""
+        return None
 
     def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
         with store.edit(self.MODULE):
